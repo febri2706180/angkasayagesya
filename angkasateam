@@ -1,0 +1,423 @@
+#include <Arduino.h>
+#include <time.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <WiFiManager.h>
+#include <PubSubClient.h>
+#include <HTTPClient.h>
+#include <Wire.h>
+#include <SPI.h>
+#include <SD.h>
+#include <RTClib.h>
+#include <Adafruit_MLX90614.h>
+#include <ESP32Servo.h>
+
+// ================== PENGATURAN SERVER ==================
+const char* PIN_DASHBOARD = "20262026";
+const char* MQTT_HOST     = "broker.hivemq.com";
+const int   MQTT_PORT     = 1883;
+String BASE = String("esp32dash/") + PIN_DASHBOARD;
+
+// Firebase Realtime Database (URL khusus per tim)
+const char* FIREBASE_URL =
+  "https://garudaoperationiot-default-rtdb.asia-southeast1.firebasedatabase.app/missions/team20.json";
+const float         SUHU_KIRIM_HOTSPOT = 45.0;
+const unsigned long HOTSPOT_JEDA_MS    = 3000;
+
+// NTP (WIB = UTC+7)
+const long  GMT_OFFSET_DETIK = 7 * 3600;
+const char* NTP_SERVER1      = "pool.ntp.org";
+const char* NTP_SERVER2      = "time.google.com";
+const unsigned long NTP_ULANG_MS = 6UL * 3600UL * 1000UL;
+
+// ================== PIN ==================
+#define SD_CS   5
+#define SD_SCK  18
+#define SD_MISO 23
+#define SD_MOSI 19
+
+#define ENA 14
+#define IN1 27
+#define IN2 26
+#define IN3 33
+#define IN4 32
+#define ENB 25
+
+#define PIN_S1 13
+#define PIN_S2 16
+const int POSISI_S1[] = {0, 50, 100, 150, 170};
+const int JUMLAH_POSISI_S1 = sizeof(POSISI_S1) / sizeof(POSISI_S1[0]);
+const int STEP_S2 = 5;
+
+// ================== OBJEK & STATE ==================
+WiFiClient netClient;
+PubSubClient mqtt(netClient);
+RTC_DS3231 rtc;
+Adafruit_MLX90614 mlx;
+Servo servo1, servo2;
+
+int idxS1 = 0;
+int s1 = POSISI_S1[0];
+int s2 = 45;
+int pwmPct = 80;
+int dirKiri = 0, dirKanan = 0;
+bool rtcOK = false, sdOK = false, moving = false;
+volatile bool mlxOK = false;            // dibaca task Core 0
+unsigned long tSensor = 0, tSave = 0, tMqtt = 0, tSuhu = 0, tMlxRetry = 0;
+
+bool ntpSudah = false;
+unsigned long lastNtpCek = 0, lastRtcSet = 0;
+
+// Suhu terakhir (ditulis Core 1, dibaca Core 0)
+volatile float suhuObjekTerakhir = NAN;
+portMUX_TYPE muxSuhu = portMUX_INITIALIZER_UNLOCKED;
+
+// Hasil Firebase (ditulis Core 0, dibaca & dipublish Core 1)
+volatile bool fbBaru = false;
+volatile bool fbOK   = false;
+char fbMsg[160]      = "";
+portMUX_TYPE muxFb   = portMUX_INITIALIZER_UNLOCKED;
+
+// ================== FUNGSI BANTU ==================
+String T(const char* k) { return BASE + "/" + k; }
+
+// HANYA dipanggil dari Core 1 (loop / callback MQTT)
+void catat(const char* fmt, ...) {
+  char b[160];
+  va_list a; va_start(a, fmt); vsnprintf(b, sizeof(b), fmt, a); va_end(a);
+  Serial.println(b);
+  if (mqtt.connected()) mqtt.publish(T("log").c_str(), b);
+}
+
+void setMotor(int kiri, int kanan) {
+  dirKiri = kiri;
+  dirKanan = kanan;
+  int duty = map(pwmPct, 0, 100, 0, 255);
+  digitalWrite(IN1, kiri > 0);  digitalWrite(IN2, kiri < 0);
+  digitalWrite(IN3, kanan > 0); digitalWrite(IN4, kanan < 0);
+  analogWrite(ENA, kiri != 0 ? duty : 0);
+  analogWrite(ENB, kanan != 0 ? duty : 0);
+}
+
+void publishServo() {
+  char b[16]; snprintf(b, sizeof(b), "%d,%d", s1, s2);
+  mqtt.publish(T("servo").c_str(), b, true);
+}
+
+void publishPwm() {
+  char b[8]; snprintf(b, sizeof(b), "%d", pwmPct);
+  mqtt.publish(T("pwm_st").c_str(), b, true);
+}
+
+void onMsg(char* topic, byte* p, unsigned int len) {
+  String t = topic, m;
+  m.reserve(len);
+  for (unsigned int i = 0; i < len; i++) m += (char)p[i];
+  m.trim();
+
+  if (t == T("motor")) {
+    static String lastM = "";
+    if (m != lastM) { lastM = m; catat("Motor: %s (PWM %d%%)", m.c_str(), pwmPct); }
+    if (m == "F")      { setMotor(1, 1);   moving = true; }
+    else if (m == "B") { setMotor(-1, -1); moving = true; }
+    else if (m == "L") { setMotor(1, -1);  moving = true; }
+    else if (m == "R") { setMotor(-1, 1);  moving = true; }
+    else               { setMotor(0, 0);   moving = false; }
+  }
+  else if (t == T("pwm")) {
+    pwmPct = constrain(m.toInt(), 0, 100);
+    if (moving) setMotor(dirKiri, dirKanan);
+    catat("Kecepatan PWM -> %d%%", pwmPct);
+    publishPwm();
+  }
+  else if (t == T("servo1")) {
+    if (m == "up") {
+      if (idxS1 < JUMLAH_POSISI_S1 - 1) idxS1++;
+    } else {
+      if (idxS1 > 0) idxS1--;
+    }
+    s1 = POSISI_S1[idxS1];
+    servo1.write(s1);
+    catat("Servo 1 -> %d derajat", s1);
+    publishServo();
+  }
+  else if (t == T("servo2")) {
+    s2 = constrain(s2 + (m == "open" ? -STEP_S2 : STEP_S2), 45, 105);
+    servo2.write(s2); catat("Servo 2 -> %d derajat", s2); publishServo();
+  }
+}
+
+void mqttReconnect() {
+  if (mqtt.connected() || millis() - tMqtt < 3000) return;
+  tMqtt = millis();
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  String id = "esp32-" + String((uint32_t)ESP.getEfuseMac(), HEX);
+  if (mqtt.connect(id.c_str(), NULL, NULL, T("status").c_str(), 0, true, "offline")) {
+    mqtt.subscribe(T("motor").c_str());
+    mqtt.subscribe(T("pwm").c_str());
+    mqtt.subscribe(T("servo1").c_str());
+    mqtt.subscribe(T("servo2").c_str());
+    mqtt.publish(T("status").c_str(), "online", true);
+    catat("ESP32 terhubung ke broker MQTT");
+    publishServo();
+    publishPwm();
+  } else {
+    Serial.printf("MQTT GAGAL, kode=%d\n", mqtt.state());
+  }
+}
+
+// HANYA dipanggil dari Core 1 (akses I2C RTC)
+String waktuStr(bool lengkap) {
+  if (!rtcOK) return "--:--:--";
+  DateTime n = rtc.now(); char b[24];
+  if (lengkap) snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d:%02d", n.year(), n.month(), n.day(), n.hour(), n.minute(), n.second());
+  else         snprintf(b, sizeof(b), "%02d:%02d:%02d", n.hour(), n.minute(), n.second());
+  return String(b);
+}
+
+void cekNTP() {
+  if (millis() - lastNtpCek < 2000) return;
+  lastNtpCek = millis();
+  if (!rtcOK || WiFi.status() != WL_CONNECTED) return;
+
+  time_t now = time(nullptr);
+  if (now < 1700000000L) return;                       // NTP belum sinkron
+
+  if (ntpSudah && millis() - lastRtcSet < NTP_ULANG_MS) return;
+
+  struct tm t;
+  localtime_r(&now, &t);
+  rtc.adjust(DateTime(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec));
+  ntpSudah = true;
+  lastRtcSet = millis();
+  catat("RTC tersinkron NTP (WIB): %s", waktuStr(true).c_str());
+}
+
+// ====== HOTSPOT -> FIREBASE (jalan di Core 0) ======
+// Tidak menyentuh MQTT maupun I2C. Hasil dititipkan ke variabel bersama.
+void kirimDataHotspot(float suhu) {
+  char msg[160];
+  bool ok = false;
+
+  if (WiFi.status() != WL_CONNECTED) {
+    snprintf(msg, sizeof(msg), "Firebase GAGAL | Code: -1 | Resp: WiFi tidak terhubung");
+  } else {
+    HTTPClient http;
+    http.setConnectTimeout(4000);
+    http.setTimeout(4000);
+
+    if (!http.begin(FIREBASE_URL)) {
+      snprintf(msg, sizeof(msg), "Firebase GAGAL | Code: -1 | Resp: http.begin() gagal");
+    } else {
+      http.addHeader("Content-Type", "application/json");
+      String payload = "{\"hotspot\":true}";           // payload sama persis dengan kode yang terbukti
+
+      int code = http.PATCH(payload);
+      String resp = (code > 0) ? http.getString() : http.errorToString(code);
+      http.end();
+
+      resp.replace("\n", " ");
+      resp.replace("\r", " ");
+      resp.trim();
+      if (resp.length() > 70) resp = resp.substring(0, 70) + "...";
+
+      ok = (code >= 200 && code < 300);
+      snprintf(msg, sizeof(msg), "Firebase %s | Code: %d | Suhu: %.1f C | Resp: %s",
+               ok ? "OK" : "GAGAL", code, suhu, resp.c_str());
+    }
+  }
+
+  Serial.println(msg);                                 // Serial aman dari Core 0
+
+  portENTER_CRITICAL(&muxFb);
+  strncpy(fbMsg, msg, sizeof(fbMsg) - 1);
+  fbMsg[sizeof(fbMsg) - 1] = '\0';
+  fbOK   = ok;
+  fbBaru = true;
+  portEXIT_CRITICAL(&muxFb);
+}
+
+void taskHotspot(void* param) {
+  for (;;) {
+    float suhu;
+    portENTER_CRITICAL(&muxSuhu);
+    suhu = suhuObjekTerakhir;
+    portEXIT_CRITICAL(&muxSuhu);
+
+    if (mlxOK && !isnan(suhu) && suhu >= SUHU_KIRIM_HOTSPOT) {
+      kirimDataHotspot(suhu);
+    }
+    vTaskDelay(pdMS_TO_TICKS(HOTSPOT_JEDA_MS));
+  }
+}
+
+// ====== SENSOR (Core 1) ======
+float bacaSuhu() {
+  if (!mlxOK) return NAN;
+  float t = mlx.readObjectTempC();
+  if (isnan(t) || t < -70 || t > 380) return NAN;      // buang pembacaan tidak valid
+  return t;
+}
+
+// Perbarui suhu terakhir tiap 500 ms, TIDAK bergantung pada koneksi MQTT
+void updateSuhu() {
+  if (millis() - tSuhu < 500) return;
+  tSuhu = millis();
+
+  // Coba deteksi ulang MLX jika sebelumnya tidak terdeteksi
+  if (!mlxOK) {
+    if (millis() - tMlxRetry >= 5000) {
+      tMlxRetry = millis();
+      mlxOK = mlx.begin();
+      if (mlxOK) catat("MLX90614 terdeteksi");
+    }
+    return;
+  }
+
+  float t = bacaSuhu();
+  if (!isnan(t)) {
+    portENTER_CRITICAL(&muxSuhu);
+    suhuObjekTerakhir = t;
+    portEXIT_CRITICAL(&muxSuhu);
+  }
+}
+
+float suhuCache() {
+  float t;
+  portENTER_CRITICAL(&muxSuhu);
+  t = suhuObjekTerakhir;
+  portEXIT_CRITICAL(&muxSuhu);
+  return t;
+}
+
+void kirimSensor() {
+  float t = suhuCache();
+  if (!isnan(t)) {
+    char sBuf[12];
+    snprintf(sBuf, sizeof(sBuf), "%.1f", t);
+    mqtt.publish(T("suhu").c_str(), sBuf);
+
+    char lBuf[40];
+    snprintf(lBuf, sizeof(lBuf), "Suhu MLX90614: %s C", sBuf);
+    mqtt.publish(T("log").c_str(), lBuf);
+  }
+  mqtt.publish(T("waktu").c_str(), waktuStr(false).c_str());
+}
+
+void simpanData() {
+  float t = suhuCache();
+  if (!rtcOK) catat("RTC tidak terdeteksi (cek kabel SDA/SCL)");
+  if (!mlxOK || isnan(t)) {
+    catat("Sensor MLX90614 gagal baca suhu");
+    return;
+  }
+
+  String ts = String(t, 1);
+  String w  = waktuStr(true);
+
+  bool fileBaru = !SD.exists("/suhu.csv");
+  File f = SD.open("/suhu.csv", FILE_APPEND);
+  if (f) {
+    if (fileBaru) f.println("Waktu,Suhu_C");
+    f.println(w + "," + ts);
+    f.close();
+    sdOK = true;
+  } else {
+    sdOK = false;
+    SD.begin(SD_CS, SPI);                              // coba pasang ulang SD
+  }
+  mqtt.publish(T("sd").c_str(), sdOK ? "ok" : "gagal", true);
+  if (!sdOK) catat("SD Card gagal menyimpan data");
+}
+
+// Publish hasil Firebase ke dashboard (dari Core 1)
+void laporFirebase() {
+  if (!fbBaru) return;
+
+  char m[160];
+  bool ok;
+  portENTER_CRITICAL(&muxFb);
+  strncpy(m, fbMsg, sizeof(m) - 1);
+  m[sizeof(m) - 1] = '\0';
+  ok = fbOK;
+  fbBaru = false;
+  portEXIT_CRITICAL(&muxFb);
+
+  if (mqtt.connected()) {
+    mqtt.publish(T("firebase").c_str(), ok ? "ok" : "gagal", true);
+    mqtt.publish(T("log").c_str(), m);
+  }
+}
+
+// ================== SETUP & LOOP ==================
+void setup() {
+  Serial.begin(115200);
+
+  ESP32PWM::allocateTimer(0);
+  ESP32PWM::allocateTimer(1);
+  ESP32PWM::allocateTimer(2);
+  ESP32PWM::allocateTimer(3);
+
+  servo1.setPeriodHertz(50);
+  servo2.setPeriodHertz(50);
+  servo1.attach(PIN_S1, 500, 2500);
+  servo2.attach(PIN_S2, 500, 2500);
+  servo1.write(s1);
+  servo2.write(s2);
+
+  pinMode(ENA, OUTPUT); pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT); pinMode(ENB, OUTPUT);
+  setMotor(0, 0);
+
+  Wire.begin(21, 22);
+  rtcOK = rtc.begin();
+  if (rtcOK && rtc.lostPower()) rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+  mlxOK = mlx.begin();
+
+  SPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+  sdOK = SD.begin(SD_CS, SPI);
+  Serial.printf("RTC:%d MLX90614:%d SD:%d\n", rtcOK, (int)mlxOK, sdOK);
+
+  // --- WiFi: portal manual setiap kali dinyalakan ---
+  WiFi.mode(WIFI_AP_STA);
+  WiFiManager wm;
+  wm.setConfigPortalTimeout(180);
+  if (!wm.startConfigPortal("ANGKASA-Team", "12341234")) {
+    Serial.println("Portal WiFi timeout, restart ESP32...");
+    delay(2000);
+    ESP.restart();
+  }
+
+  // Setelah terhubung: matikan AP, jangan turunkan daya, matikan power-save
+  // (HTTPS ke Firebase butuh koneksi stabil)
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+
+  Serial.print("WiFi OK, IP: "); Serial.println(WiFi.localIP());
+  Serial.println("Topik MQTT: " + BASE);
+
+  configTime(GMT_OFFSET_DETIK, 0, NTP_SERVER1, NTP_SERVER2);
+
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  mqtt.setBufferSize(512);
+  mqtt.setKeepAlive(15);
+  mqtt.setSocketTimeout(2);
+  mqtt.setCallback(onMsg);
+
+  // Task Firebase di Core 0 (stack 12 KB untuk TLS)
+  xTaskCreatePinnedToCore(taskHotspot, "hotspot", 12288, NULL, 1, NULL, 0);
+}
+
+void loop() {
+  mqttReconnect();
+  mqtt.loop();
+  cekNTP();
+  updateSuhu();        // baca MLX (I2C) hanya dari Core 1
+  laporFirebase();     // publish hasil Firebase dari Core 1
+
+  if (millis() - tSensor >= 1000)  { tSensor = millis(); if (mqtt.connected()) kirimSensor(); }
+  if (millis() - tSave   >= 15000) { tSave   = millis(); if (mqtt.connected()) simpanData(); }
+}
